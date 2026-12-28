@@ -1,0 +1,192 @@
+# ЗАПОЛНИТЕ: адреса hosts.*.ssh.host, URL, compose.directory/project_name и logs.directory.
+# Пароли и токен находятся в .env. Запуск: docker compose up -d --build.
+version: 1
+
+monitor:
+  interval_seconds: 300
+  report_timezone: Europe/Moscow
+  cycle_timeout_seconds: 90
+  reminders_seconds: 1800
+  http:
+    total_timeout_seconds: 6
+    attempts: 2
+    retry_delay_seconds: 10
+    slow_response_ms: 1000
+
+telegram:
+  token_env: TELEGRAM_BOT_TOKEN
+  proxy_url_env: TELEGRAM_PROXY_URL # Не задано/пусто — напрямую. Прокси только для Telegram.
+  password_hash_env: BOT_LOGIN_PASSWORD_HASH
+  password_version: "1"
+  admin_user_ids_env: TELEGRAM_ADMIN_IDS
+  session_ttl_days: 30
+
+storage:
+  sqlite_path: /data/o3go_monitor.sqlite3
+  samples_retention_days: 30
+  incidents_retention_days: 180
+  actions_retention_days: 180
+
+defaults:
+  ssh:
+    python_path: /usr/bin/python3 # Бот передаёт команды по SSH; установка сборщика не нужна.
+    use_sudo: false # Для текущего пользователя root повышение прав не требуется.
+    connect_timeout_seconds: 5
+    snapshot_timeout_seconds: 45
+  host_metrics:
+    enabled: true
+    thresholds:
+      cpu_warn_pct: 85
+      cpu_critical_pct: 95
+      ram_warn_pct: 85
+      ram_critical_pct: 95
+      disk_free_warn_pct: 15
+      disk_free_critical_pct: 5
+      disk_free_warn_gb: 5
+      disk_free_critical_gb: 1
+  recovery:
+    mode: observe # safe_restart включает автоматические действия из разрешённого списка.
+    cooldown_seconds: 1800
+    max_actions_per_6h: 2
+    verify_timeout_seconds: 180
+  logs:
+    scan_timeout_seconds: 60
+
+hosts:
+  stat:
+    title: stats_cloud
+    ssh:
+      host: 65.108.142.251 # ЗАМЕНИТЬ на IP/домен сервера статистики (o3go + o3go_wa).
+      port: 22
+      user: root # Существующий SSH-пользователь сервера.
+      auth_method: password
+      password_env: STAT_SSH_PASSWORD
+      known_hosts_file: /run/secrets/known_hosts
+  campaigner:
+    title: camp_cloud
+    ssh:
+      host: 157.180.4.246 # ЗАМЕНИТЬ на IP/домен второго сервера.
+      port: 22
+      user: root
+      auth_method: password
+      password_env: CAMPAIGNER_SSH_PASSWORD
+      known_hosts_file: /run/secrets/known_hosts
+
+services:
+  o3go:
+    title: o3go_stat
+    host: stat
+    base_url: https://apistat.o3go.ru # ЗАМЕНИТЬ.
+    checks:
+      - id: api
+        path: /health/ready
+        expected_service: o3go
+        expected_checks: {postgres: ok, redis: ok}
+      - id: web
+        url: https://stat.o3go.ru/health/nginx
+        expected_service: o3go
+        expected_checks: {nginx: ok}
+    compose:
+      directory: /opt/o3go_stat
+      files: [docker-compose.yml]
+      project_name: o3go_stat
+      required_services: [db, redis, api, worker-webhook, worker-analytics, web]
+      optional_services: [flower]
+    diagnostics:
+      local_api_url: http://127.0.0.1:8000/health/ready
+      local_web_url: http://127.0.0.1:8888/health/nginx
+    recovery:
+      automatic_restart_services: [api, web]
+      manual_restart_services: [api, web]
+      manual_start_services: [api, web]
+    logs:
+      directory: /opt/o3go_stat/log
+      source_timezone: UTC
+      legacy_timestamps: true
+      components:
+        api: app.log
+        worker-webhook: worker-webhook.log
+        worker-analytics: worker-analytics.log
+        flower: flower.log
+
+  o3go_wa:
+    title: o3go_wa
+    host: stat
+    base_url: https://apistat2.o3go.ru # ЗАМЕНИТЬ. Можно вместо path использовать полный url у проверки.
+    checks:
+      - id: api
+        path: /health/ready
+        expected_service: o3go_wa
+        expected_checks: {postgres: ok}
+      - id: web
+        url: https://wastat.o3go.ru/health/nginx
+        expected_service: o3go_wa
+        expected_checks: {nginx: ok}
+    compose:
+      directory: /opt/o3go_wa
+      files: [docker-compose.yml]
+      project_name: o3go_wa
+      required_services: [db, api, web]
+    diagnostics:
+      local_api_url: http://127.0.0.1:8390/health/ready
+      local_web_url: http://127.0.0.1:8880/health/nginx
+    recovery:
+      automatic_restart_services: [api, web]
+      manual_restart_services: [api, web]
+      manual_start_services: [api, web]
+    logs:
+      directory: /opt/o3go_wa/app/log
+      source_timezone: UTC # СВЕРИТЬ: старый formatter WA мог писать местное время с суффиксом Z.
+      legacy_timestamps: true
+      components: {api: app.log}
+
+  o3go_campaigner:
+    title: o3go_camp
+    host: campaigner
+    base_url: https://campaigner.o3go.ru # ЗАМЕНИТЬ на внешний адрес API.
+    checks:
+      - id: api
+        path: /health/ready
+        expected_service: o3go-campaigner
+        expected_checks: {postgres: ok, redis: ok}
+      - id: web
+        url: https://camp2.o3go.ru/health/web
+        expected_service: o3go-campaigner-web
+        expected_checks: {web: ok}
+    compose:
+      directory: /opt/o3go_camp
+      files: [docker-compose.yml]
+      project_name: o3go_camp
+      required_services:
+        - db
+        - redis
+        - api
+        - celery-beat
+        - worker-critical
+        - worker-normal
+        - worker-background
+        - worker-phone-check
+        - worker-link-processing
+        - worker-ai-rewrite
+        - next-web
+        - web
+    diagnostics:
+      local_api_url: http://127.0.0.1:5001/health/ready
+      local_web_url: http://127.0.0.1:3000/health/web
+    recovery:
+      automatic_restart_services: [api, web, next-web]
+      manual_restart_services: [api, web, next-web]
+      manual_start_services: [api, web, next-web]
+    logs:
+      directory: /opt/o3go_camp/log # После обновления логирования; сверить реальный путь.
+      source_timezone: UTC # Сверить с часовым поясом контейнеров: formatter тот же, что в WA.
+      legacy_timestamps: true
+      components:
+        api: app.log
+        celery-beat: celery-beat.log
+        worker-critical: worker-critical.log
+        worker-normal: worker-normal.log
+        worker-background: worker-background.log
+        worker-phone-check: worker-phone-check.log
+        worker-link-processing: worker-link-processing.log
+        worker-ai-rewrite: worker-ai-rewrite.log
