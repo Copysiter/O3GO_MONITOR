@@ -54,6 +54,58 @@ async def test_outbox_dedup_and_current_access(db, config):
     assert not await db.rows("SELECT * FROM notification_outbox")
 
 
+async def test_outbox_schema_upgrade_adds_attachment_columns(tmp_path):
+    import sqlite3
+
+    path = tmp_path / "legacy.sqlite3"
+    connection = sqlite3.connect(path)
+    connection.execute(
+        "CREATE TABLE notification_outbox("
+        "id INTEGER PRIMARY KEY, event_key TEXT NOT NULL, user_id INTEGER NOT NULL, "
+        "text TEXT NOT NULL, created REAL NOT NULL, next_attempt REAL NOT NULL, "
+        "attempts INTEGER NOT NULL DEFAULT 0, sent REAL, telegram_message_id INTEGER, "
+        "UNIQUE(event_key,user_id))"
+    )
+    connection.commit()
+    connection.close()
+    legacy = await Database(str(path)).open()
+    try:
+        columns = {row["name"] for row in await legacy.rows("PRAGMA table_info(notification_outbox)")}
+        assert {"scope", "report_id"} <= columns
+        versions = {row["version"] for row in await legacy.rows("SELECT version FROM schema_migrations")}
+        assert 2 in versions
+    finally:
+        await legacy.close()
+
+
+async def test_incident_outbox_carries_service_scope_and_report(config, db, remote, http):
+    await db.login(1, 42, 42, auth_version(config), time.time() + 100, True)
+    remote.unhealthy.add(("o3go", "api"))
+    engine = Engine(config, db, remote, http)
+    try:
+        report = await engine.check()
+        outbox = await db.rows("SELECT * FROM notification_outbox")
+        assert len(outbox) == 1
+        assert outbox[0]["scope"] == "service:o3go"
+        assert outbox[0]["report_id"] == report["id"]
+    finally:
+        await engine.close()
+
+
+async def test_incident_outbox_carries_host_scope_and_report(config, db, remote, http):
+    await db.login(1, 42, 42, auth_version(config), time.time() + 100, True)
+    remote.unavailable.add("stat")
+    engine = Engine(config, db, remote, http)
+    try:
+        report = await engine.check()
+        outbox = await db.rows("SELECT * FROM notification_outbox")
+        assert len(outbox) == 1
+        assert outbox[0]["scope"] == "host:stat"
+        assert outbox[0]["report_id"] == report["id"]
+    finally:
+        await engine.close()
+
+
 async def test_successful_manual_report_shared_host_and_single_flight(config, db, remote, http):
     engine = Engine(config, db, remote, http)
     try:

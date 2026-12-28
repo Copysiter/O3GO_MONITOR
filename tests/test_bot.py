@@ -453,3 +453,59 @@ async def test_cancel_invalidates_confirmation(config, db, remote, http):
     finally:
         await app.bot.session.close()
         await engine.close()
+
+
+async def run_outbox_once(app, db, timeout=2.0):
+    task = asyncio.create_task(app.outbox())
+    try:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if not await db.rows("SELECT 1 FROM notification_outbox WHERE sent IS NULL"):
+                return
+            await asyncio.sleep(0.01)
+        raise AssertionError("outbox did not send the notification")
+    finally:
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+
+
+async def test_outbox_attaches_service_html_to_notification(menu_app, db, remote):
+    app, session = menu_app
+    await db.login(1, 42, 42, app.engine.auth_version, time.time() + 100, True)
+    remote.unhealthy.add(("o3go", "api"))
+    report = await app.engine.check()
+    row = (await db.rows("SELECT * FROM notification_outbox"))[0]
+    assert row["scope"] == "service:o3go"
+    await run_outbox_once(app, db)
+    documents = [call for call in session.calls if isinstance(call, SendDocument)]
+    assert len(documents) == 1
+    document = documents[0]
+    assert document.document.filename == f"o3go_stat_service_{report['id']}.html"
+    assert "HTML-отчёт" in document.caption and "o3go_stat — сервис" in document.caption
+    html = document.document.data.decode("utf-8")
+    assert f"Проверка #{report['id']}" in html
+    assert '<div class="check-name">api</div>' in html
+    assert "o3go_wa" not in html
+    assert (await db.rows("SELECT sent FROM notification_outbox"))[0]["sent"] is not None
+
+
+async def test_outbox_attaches_host_html_to_notification(menu_app, db, remote):
+    app, session = menu_app
+    await db.login(1, 42, 42, app.engine.auth_version, time.time() + 100, True)
+    remote.unavailable.add("stat")
+    report = await app.engine.check()
+    row = (await db.rows("SELECT * FROM notification_outbox"))[0]
+    assert row["scope"] == "host:stat"
+    await run_outbox_once(app, db)
+    documents = [call for call in session.calls if isinstance(call, SendDocument)]
+    assert len(documents) == 1
+    document = documents[0]
+    assert document.document.filename == f"stats_cloud_server_{report['id']}.html"
+    assert "HTML-отчёт" in document.caption and "stats_cloud — сервер" in document.caption
+    html = document.document.data.decode("utf-8")
+    assert f"Проверка #{report['id']}" in html
+    assert "stats_cloud" in html
+    assert "camp_cloud" not in html

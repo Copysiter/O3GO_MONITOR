@@ -104,8 +104,14 @@ class Engine:
     async def latest(self):
         return await self.db.state("latest_report")
 
-    async def notify(self, key, text):
-        await self.db.enqueue(key, scrub(text, self.config.secret_values()), self.auth_version)
+    async def notify(self, key, text, *, scope=None, report_id=None):
+        await self.db.enqueue(
+            key,
+            scrub(text, self.config.secret_values()),
+            self.auth_version,
+            scope=scope,
+            report_id=report_id,
+        )
 
     async def _host(self, name):
         cfg = self.config.hosts[name]
@@ -471,9 +477,10 @@ class Engine:
                 auth_version=self.auth_version,
                 muted=bool(await self.db.maintenance("host:" + name)),
                 label=host.get("title", name),
+                report_id=report["id"],
             )
             for key, message in events:
-                await self.notify(key, message)
+                await self.notify(key, message, scope="host:" + name, report_id=report["id"])
         for name, data in report["services"].items():
             host = report["hosts"][data["host"]]
             issues = {}
@@ -516,9 +523,10 @@ class Engine:
                     auth_version=self.auth_version,
                     muted=bool(data["maintenance"]),
                     label=data.get("title", name),
+                    report_id=report["id"],
                 )
                 for key, message in events:
-                    await self.notify(key, message)
+                    await self.notify(key, message, scope="service:" + name, report_id=report["id"])
 
     def resources_safe(self, host_id, host):
         """Recovery uses the current sample, independent of alert debounce counters."""
@@ -616,6 +624,7 @@ class Engine:
             await self.notify(
                 f"recovery-error:{name}:{int(time.time() // 1800)}",
                 f"⚠️ {name}: восстановление не выполнено ({type(exc).__name__})",
+                scope="service:" + name,
             )
 
     async def perform_action(
@@ -662,6 +671,7 @@ class Engine:
                 f"♻️ {cfg.title} / {component}: {kind}\n"
                 f"{'Автоматическое действие' if automatic else 'Подтверждено администратором'}\n"
                 f"ID действия: {action_id[:8]}",
+                scope="service:" + name,
             )
             try:
                 await self.db.action_status(action_id, "running", "Команда отправляется")
@@ -683,6 +693,7 @@ class Engine:
                     await self.notify(
                         f"action:{action_id}:result",
                         f"⚠️ {name}/{component}: {response.get('detail', status)}",
+                        scope="service:" + name,
                     )
                     return response
                 deadline = time.monotonic() + cfg.recovery.verify_timeout_seconds
@@ -708,6 +719,7 @@ class Engine:
                                 f"action:{action_id}:result",
                                 f"✅ {name}/{component}: восстановлен после {kind}\n"
                                 f"Подтверждены Docker healthcheck и {self.config.monitor.http.recovery_successes} HTTP-проверки",
+                                scope="service:" + name,
                             )
                             return {"status": "success", "detail": "Восстановление подтверждено"}
                     await asyncio.sleep(min(10, max(0.1, deadline - time.monotonic())))
@@ -718,6 +730,7 @@ class Engine:
                     f"action:{action_id}:result",
                     f"🔴 {name}/{component}: {kind} выполнен, сервис не восстановился. "
                     "Повтор ограничен политикой.",
+                    scope="service:" + name,
                 )
                 return {"status": "failed", "detail": "Восстановление не подтверждено"}
             except (RemoteError, TimeoutError, asyncio.CancelledError):
@@ -728,6 +741,7 @@ class Engine:
                     f"action:{action_id}:unknown",
                     f"⚠️ {name}/{component}: результат действия неизвестен. "
                     "Повтор заблокирован до сверки состояния.",
+                    scope="service:" + name,
                 )
                 raise
 
@@ -748,6 +762,7 @@ class Engine:
                         f"action:{row['id']}:reconciled",
                         f"ℹ️ {row['service']}/{row['component']}: "
                         "результат прежнего действия уточнён. Сервер подтвердил выполнение команды.",
+                        scope="service:" + row["service"],
                     )
             except RemoteError:
                 continue

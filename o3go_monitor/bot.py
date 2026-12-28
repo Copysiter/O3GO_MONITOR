@@ -746,6 +746,56 @@ class TelegramApp:
                 user_id, f"⚠️ Действие не подтверждено ({type(exc).__name__}). Проверьте отчёт."
             )
 
+    async def notification_document(self, row):
+        """Build the HTML report matching the scope and report of a queued notification."""
+        report = None
+        if row["report_id"] is not None:
+            rows = await self.engine.db.rows(
+                "SELECT report FROM check_runs WHERE id=? AND report IS NOT NULL",
+                (row["report_id"],),
+            )
+            if rows:
+                try:
+                    report = json.loads(rows[0]["report"])
+                except (TypeError, ValueError):
+                    report = None
+        if not report:
+            report = await self.engine.latest()
+        if not report:
+            return None
+        scope_kind, _, name = (row["scope"] or "").partition(":")
+        kind = target = None
+        if scope_kind == "host" and name in self.config.hosts:
+            kind, target = "host", name
+        elif scope_kind == "service" and name in self.config.services:
+            kind, target = "service", name
+        html = report_html(
+            report,
+            self.config.monitor.report_timezone,
+            self.config.monitor.interval_seconds,
+            target,
+            active_incidents=await self.active_incident_count(),
+        )
+        if kind == "host":
+            label = report.get("hosts", {}).get(target, {}).get("title", target)
+            safe = re.sub(r"[^0-9A-Za-z_.-]+", "_", str(label)).strip("._") or "server"
+            filename = f"{safe}_server_{report['id']}.html"
+            heading = f"{label} — сервер"
+        elif kind == "service":
+            label = report.get("services", {}).get(target, {}).get("title", target)
+            safe = re.sub(r"[^0-9A-Za-z_.-]+", "_", str(label)).strip("._") or "service"
+            filename = f"{safe}_service_{report['id']}.html"
+            heading = f"{label} — сервис"
+        else:
+            filename = f"o3go_monitor_report_{report['id']}.html"
+            heading = "O3GO Monitor — общий отчёт"
+        caption = (
+            f"📎 HTML-отчёт · {heading}\n"
+            f"Проверка #{report['id']} · "
+            f"{stamp(report['finished'], self.config.monitor.report_timezone)}"
+        )
+        return filename, html.encode("utf-8"), caption
+
     async def outbox(self):
         while True:
             try:
@@ -771,6 +821,16 @@ class TelegramApp:
                         for part in parts:
                             message = await self.bot.send_message(
                                 user["chat_id"], part, parse_mode=parse_mode
+                            )
+                        document = await self.notification_document(row)
+                        if document:
+                            filename, data, caption = document
+                            await self.bot.send_document(
+                                chat_id=user["chat_id"],
+                                document=BufferedInputFile(data, filename=filename),
+                                caption=caption,
+                                reply_to_message_id=message.message_id,
+                                request_timeout=120,
                             )
                         await self.engine.db.execute(
                             "UPDATE notification_outbox SET sent=?,telegram_message_id=? WHERE id=?",

@@ -46,7 +46,8 @@ CREATE TABLE IF NOT EXISTS confirmations(
 CREATE TABLE IF NOT EXISTS notification_outbox(
  id INTEGER PRIMARY KEY, event_key TEXT NOT NULL, user_id INTEGER NOT NULL,
  text TEXT NOT NULL, created REAL NOT NULL, next_attempt REAL NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,
- sent REAL, telegram_message_id INTEGER, UNIQUE(event_key,user_id));
+ sent REAL, telegram_message_id INTEGER, scope TEXT, report_id INTEGER,
+ UNIQUE(event_key,user_id));
 """
 
 
@@ -68,7 +69,18 @@ class Database:
         await self.connection.execute("PRAGMA busy_timeout=5000")
         await self.connection.execute("PRAGMA foreign_keys=ON")
         await self.connection.executescript(SCHEMA)
+        await self._migrate()
         return self
+
+    async def _migrate(self):
+        """Add columns introduced after the first deployed schema."""
+        cursor = await self.connection.execute("PRAGMA table_info(notification_outbox)")
+        columns = {row["name"] for row in await cursor.fetchall()}
+        if "scope" not in columns:
+            await self.connection.execute("ALTER TABLE notification_outbox ADD COLUMN scope TEXT")
+        if "report_id" not in columns:
+            await self.connection.execute("ALTER TABLE notification_outbox ADD COLUMN report_id INTEGER")
+        await self.connection.execute("INSERT OR IGNORE INTO schema_migrations VALUES(2, unixepoch())")
 
     async def close(self):
         if self.connection:
@@ -223,7 +235,16 @@ class Database:
         )
 
     async def incident_updates(
-        self, scope, issues, *, complete, reminders, muted=False, auth_version=None, label=None
+        self,
+        scope,
+        issues,
+        *,
+        complete,
+        reminders,
+        muted=False,
+        auth_version=None,
+        label=None,
+        report_id=None,
     ):
         """Commit incident changes and notification events in one transaction."""
         now = time.time()
@@ -275,11 +296,11 @@ class Database:
                             )
             if auth_version is not None:
                 for key, text in events:
-                    await self._enqueue(conn, key, text, auth_version, now)
+                    await self._enqueue(conn, key, text, auth_version, now, scope=scope, report_id=report_id)
         return events
 
     @staticmethod
-    async def _enqueue(conn, key, text, auth_version, now):
+    async def _enqueue(conn, key, text, auth_version, now, *, scope=None, report_id=None):
         # A long Telegram outage must not replay every obsolete reminder.
         parts = key.split(":")
         pattern = None
@@ -293,15 +314,16 @@ class Database:
                 (pattern, key),
             )
         await conn.execute(
-            "INSERT OR IGNORE INTO notification_outbox(event_key,user_id,text,created,next_attempt) "
-            "SELECT ?,user_id,?,?,? FROM users WHERE expires>? AND auth_version=? AND subscribed=1",
-            (key, text, now, now, now, auth_version),
+            "INSERT OR IGNORE INTO notification_outbox"
+            "(event_key,user_id,text,created,next_attempt,scope,report_id) "
+            "SELECT ?,user_id,?,?,?,?,? FROM users WHERE expires>? AND auth_version=? AND subscribed=1",
+            (key, text, now, now, scope, report_id, now, auth_version),
         )
 
-    async def enqueue(self, key, text, auth_version):
+    async def enqueue(self, key, text, auth_version, *, scope=None, report_id=None):
         now = time.time()
         async with self.transaction() as conn:
-            await self._enqueue(conn, key, text, auth_version, now)
+            await self._enqueue(conn, key, text, auth_version, now, scope=scope, report_id=report_id)
 
     async def cleanup(self, storage):
         now = time.time()
